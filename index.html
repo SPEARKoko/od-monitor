@@ -25,6 +25,12 @@
   .warn { color: #b26a00; font-weight: bold; }
   .bad  { color: #c00; font-weight: bold; }
   #note { color: #666; font-size: 14px; margin-top: 6px; }
+  #names { margin-top: 22px; padding-top: 12px; border-top: 1px solid #ddd; }
+  #names h3 { font-size: 16px; margin: 0 0 8px; }
+  #names .row { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  #names label { width: 5.2em; white-space: nowrap; }
+  #names input { flex: 1; max-width: 320px; font-size: 16px; padding: 6px 8px; }
+  #names .hint { color: #666; font-size: 13px; margin-top: 4px; }
 </style>
 </head>
 <body>
@@ -48,6 +54,11 @@
     </div>
     <canvas id="chart" style="margin-top:12px"></canvas>
     <div id="note"></div>
+    <div id="names">
+      <h3>曲线名字</h3>
+      <div id="nameList"></div>
+      <div class="hint">填了名字，图例和表格里就显示这个名字；留空就显示"第 N 路"。名字只保存在这台设备的这个浏览器里。</div>
+    </div>
   </div>
 </div>
 
@@ -66,7 +77,7 @@ const C = { 1: 1.175, 2: 1.098, 3: 1.135, 4: 1.108, 5: 1.115, 6: 0.781 };
 // 开始记录时各取一个样测酶标仪，把数填在这里，例如 { 1: 0.102, 2: 0.098, ... }。
 // 填了的路：OD600 = 起点 OD + log10(第一个点的 V ÷ 现在的 V) ÷ K（只用斜率 K，不用 C）
 // 没填（null）的路：按校准时的培养基算，OD600 = (C − log10(V)) ÷ K
-const OD_START = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 };
+const OD_START = { 1: null, 2: null, 3: null, 4: null, 5: null, 6: null };
 // 信号低于这个电压时读数已经不可靠（量程到头了），图上不再画
 const V_MIN = 0.02;
 
@@ -149,8 +160,40 @@ function odEstimate(c) {
   });
 }
 
+// ===== 曲线名字：存在浏览器里，换设备要重新填 =====
+// 想让所有设备都默认显示同样的名字，可以直接写在这里，例如 { 1: '880nm 1.3mW', 2: '黑暗对照' }
+const DEFAULT_NAMES = {};
+let names = {};
+try { names = JSON.parse(localStorage.getItem('od_names') || '{}') || {}; } catch (e) { names = {}; }
+function saveNames() { try { localStorage.setItem('od_names', JSON.stringify(names)); } catch (e) {} }
+function nameOf(ch) { return (names[ch] || DEFAULT_NAMES[ch] || '').trim(); }
+function labelOf(ch) { return nameOf(ch) || '第 ' + ch + ' 路'; }
+function esc(t) { return String(t).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])); }
+
+let nameTimer = null;
+function buildNameInputs(channels) {
+  const box = document.getElementById('nameList');
+  const want = channels.map(c => c.ch).join(',');
+  if (box.dataset.built === want) return;                 // 已经建好了，不要打断正在输入的人
+  box.dataset.built = want;
+  box.textContent = '';
+  channels.forEach(c => {
+    const row = document.createElement('div'); row.className = 'row';
+    const lab = document.createElement('label'); lab.textContent = '第 ' + c.ch + ' 路'; lab.htmlFor = 'name' + c.ch;
+    const inp = document.createElement('input'); inp.id = 'name' + c.ch; inp.type = 'text'; inp.maxLength = 40;
+    inp.placeholder = DEFAULT_NAMES[c.ch] || '例如 880nm 1.3mW';
+    inp.value = names[c.ch] || '';
+    inp.addEventListener('input', () => {
+      names[c.ch] = inp.value; saveNames();
+      clearTimeout(nameTimer); nameTimer = setTimeout(() => { if (lastData) draw(lastData); }, 400);
+    });
+    row.appendChild(lab); row.appendChild(inp); box.appendChild(row);
+  });
+}
+
 function draw(channels) {
   lastData = channels;
+  buildNameInputs(channels);
   const color = c => COLORS[(c.ch - 1) % COLORS.length];
 
   // 状态表：每一路一行
@@ -163,7 +206,7 @@ function draw(channels) {
     const l = c.rows[c.rows.length - 1], a = absorbance(c.rows);
     const aLast = a[a.length - 1];
     const o = odEstimate(c), oLast = o[o.length - 1];
-    html += '<tr><td><span class="dot" style="background:' + color(c) + '"></span>第 ' + c.ch + ' 路</td>' +
+    html += '<tr><td><span class="dot" style="background:' + color(c) + '"></span>第 ' + c.ch + ' 路' + (nameOf(c.ch) ? '　' + esc(nameOf(c.ch)) : '') + '</td>' +
       '<td><b>' + l.diff_mean.toFixed(4) + ' V</b></td>' +
       '<td><span class="' + cvClass(l.cv_percent) + '">' + l.cv_percent.toFixed(2) + '%</span></td>' +
       '<td>' + l.v_off.toFixed(4) + ' V</td>' +
@@ -183,7 +226,7 @@ function draw(channels) {
   };
 
   const datasets = channels.map(c => ({
-    label: '第 ' + c.ch + ' 路',
+    label: labelOf(c.ch),
     data: align(c.rows, mode === 'O' ? odEstimate(c) : mode === 'A' ? absorbance(c.rows) : c.rows.map(r => r.diff_mean)),
     borderWidth: 2, pointRadius: 0, spanGaps: true,
     borderColor: color(c), backgroundColor: color(c)
