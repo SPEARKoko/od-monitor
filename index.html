@@ -44,6 +44,7 @@
       <button id="refresh">刷新数据</button>
       <button id="modeV" class="on">信号 (V)</button>
       <button id="modeA">吸光度 A</button>
+      <button id="modeO">OD600</button>
     </div>
     <canvas id="chart" style="margin-top:12px"></canvas>
     <div id="note"></div>
@@ -54,7 +55,15 @@
 let password = null;
 let chart = null;
 let lastData = null;
-let mode = 'V';                       // 'V' = 信号电压；'A' = 吸光度 log10(V0/V)
+let mode = 'V';                       // 'V' = 信号电压；'A' = 吸光度 log10(V0/V)；'O' = 估算的 OD600 增量
+
+// ===== 校准参数（2026-12-08 校准；重新校准后只改这里）=====
+// 每一路一条直线：log10(信号 V) = C − K × OD600，所以 OD600 = (C − log10(V)) ÷ K
+// OD600 指酶标仪 200 µL、PathCheck 校正到 1 cm 后的读数（没有扣培养基本底）
+const K = { 1: 12.08, 2: 11.99, 3: 12.25, 4: 12.17, 5: 12.46, 6: 10.16 };
+const C = { 1: 1.175, 2: 1.098, 3: 1.135, 4: 1.108, 5: 1.115, 6: 0.781 };
+// 信号低于这个电压时读数已经不可靠（量程到头了），图上不再画
+const V_MIN = 0.02;
 
 const COLORS = ['#1f6fd1', '#e07b00', '#2a9d4b', '#9b3bd1', '#00a0a8', '#8a6d1f'];
 const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
@@ -121,6 +130,12 @@ function absorbance(rows) {
   return rows.map(r => (v0 > 0 && r.diff_mean > 0) ? Math.log10(v0 / r.diff_mean) : null);
 }
 
+// 换算成酶标仪 PathCheck 后的 OD600；没有校准参数的路、或信号太低时返回 null
+function odEstimate(c) {
+  const k = K[c.ch], c0 = C[c.ch];
+  return c.rows.map(r => (k === undefined || c0 === undefined || !(r.diff_mean >= V_MIN)) ? null : (c0 - Math.log10(r.diff_mean)) / k);
+}
+
 function draw(channels) {
   lastData = channels;
   const color = c => COLORS[(c.ch - 1) % COLORS.length];
@@ -130,15 +145,17 @@ function draw(channels) {
   channels.forEach(c => { const l = c.rows[c.rows.length - 1]; if (l.time > latest.time) latest = l; });
   let html = '最新时间：' + latest.time +
     ('temp_c' in latest && !isNaN(latest.temp_c) ? '　芯片温度：' + latest.temp_c.toFixed(1) + ' °C' : '') +
-    '<div class="scroll"><table><tr><th></th><th>平均信号</th><th>CV</th><th>暗电压</th><th>吸光度 A</th><th>点数</th></tr>';
+    '<div class="scroll"><table><tr><th></th><th>平均信号</th><th>CV</th><th>暗电压</th><th>吸光度 A</th><th>OD600</th><th>点数</th></tr>';
   channels.forEach(c => {
     const l = c.rows[c.rows.length - 1], a = absorbance(c.rows);
     const aLast = a[a.length - 1];
+    const o = odEstimate(c), oLast = o[o.length - 1];
     html += '<tr><td><span class="dot" style="background:' + color(c) + '"></span>第 ' + c.ch + ' 路</td>' +
       '<td><b>' + l.diff_mean.toFixed(4) + ' V</b></td>' +
       '<td><span class="' + cvClass(l.cv_percent) + '">' + l.cv_percent.toFixed(2) + '%</span></td>' +
       '<td>' + l.v_off.toFixed(4) + ' V</td>' +
       '<td>' + (aLast === null ? '—' : aLast.toFixed(3)) + '</td>' +
+      '<td>' + (oLast === null ? (K[c.ch] === undefined ? '未校准' : '<span class="bad">超量程</span>') : oLast.toFixed(3)) + '</td>' +
       '<td>' + c.rows.length + '</td></tr>';
   });
   document.getElementById('status').innerHTML = html + '</table></div>';
@@ -153,7 +170,7 @@ function draw(channels) {
 
   const datasets = channels.map(c => ({
     label: '第 ' + c.ch + ' 路',
-    data: align(c.rows, mode === 'A' ? absorbance(c.rows) : c.rows.map(r => r.diff_mean)),
+    data: align(c.rows, mode === 'O' ? odEstimate(c) : mode === 'A' ? absorbance(c.rows) : c.rows.map(r => r.diff_mean)),
     borderWidth: 2, pointRadius: 0, spanGaps: true,
     borderColor: color(c), backgroundColor: color(c)
   }));
@@ -173,7 +190,7 @@ function draw(channels) {
       interaction: { mode: 'index', intersect: false },
       scales: {
         x: { title: { display: true, text: '时间' }, ticks: { maxTicksLimit: 8 } },
-        y: { title: { display: true, text: mode === 'A' ? '吸光度 A = log10(V0 / V)' : '信号：开灯 − 暗电压 (V)' } },
+        y: { title: { display: true, text: mode === 'O' ? 'OD600（换算成酶标仪 PathCheck 后）' : mode === 'A' ? '吸光度 A = log10(V0 / V)' : '信号：开灯 − 暗电压 (V)' } },
         y1: { display: hasTemp, position: 'right',
               title: { display: true, text: '温度 (°C)' }, grid: { drawOnChartArea: false } }
       }
@@ -182,7 +199,11 @@ function draw(channels) {
 
   document.getElementById('modeV').className = mode === 'V' ? 'on' : '';
   document.getElementById('modeA').className = mode === 'A' ? 'on' : '';
-  document.getElementById('note').textContent = mode === 'A'
+  document.getElementById('modeO').className = mode === 'O' ? 'on' : '';
+  document.getElementById('note').textContent = mode === 'O'
+    ? 'OD600 = (C − log10(信号)) ÷ K，按 2026-12-08 的校准换算成酶标仪 PathCheck 后的读数（1 cm，未扣培养基本底），误差约 ±0.005–0.01。' +
+      '只有在 LED 亮度、对光和培养基都和校准时一样的前提下才准。信号低于 ' + V_MIN + ' V 后不再画（超量程）。'
+    : mode === 'A'
     ? '吸光度：每一路用自己的第一个点当空白 V0。点图例可以隐藏某一路。'
     : '点图例可以隐藏某一路。';
 }
@@ -209,6 +230,7 @@ document.getElementById('refresh').onclick = async () => {
 };
 document.getElementById('modeV').onclick = () => { mode = 'V'; if (lastData) draw(lastData); };
 document.getElementById('modeA').onclick = () => { mode = 'A'; if (lastData) draw(lastData); };
+document.getElementById('modeO').onclick = () => { mode = 'O'; if (lastData) draw(lastData); };
 </script>
 </body>
 </html>
