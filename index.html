@@ -62,6 +62,11 @@ let mode = 'V';                       // 'V' = 信号电压；'A' = 吸光度 lo
 // OD600 指酶标仪 200 µL、PathCheck 校正到 1 cm 后的读数（没有扣培养基本底）
 const K = { 1: 12.08, 2: 11.99, 3: 12.25, 4: 12.17, 5: 12.46, 6: 10.16 };
 const C = { 1: 1.175, 2: 1.098, 3: 1.135, 4: 1.108, 5: 1.115, 6: 0.781 };
+// 每次实验起点的 OD600（酶标仪 PathCheck 后的值）。培养基和校准时不一样时必须填：
+// 开始记录时各取一个样测酶标仪，把数填在这里，例如 { 1: 0.102, 2: 0.098, ... }。
+// 填了的路：OD600 = 起点 OD + log10(第一个点的 V ÷ 现在的 V) ÷ K（只用斜率 K，不用 C）
+// 没填（null）的路：按校准时的培养基算，OD600 = (C − log10(V)) ÷ K
+const OD_START = { 1: null, 2: null, 3: null, 4: null, 5: null, 6: null };
 // 信号低于这个电压时读数已经不可靠（量程到头了），图上不再画
 const V_MIN = 0.02;
 
@@ -132,8 +137,16 @@ function absorbance(rows) {
 
 // 换算成酶标仪 PathCheck 后的 OD600；没有校准参数的路、或信号太低时返回 null
 function odEstimate(c) {
-  const k = K[c.ch], c0 = C[c.ch];
-  return c.rows.map(r => (k === undefined || c0 === undefined || !(r.diff_mean >= V_MIN)) ? null : (c0 - Math.log10(r.diff_mean)) / k);
+  const k = K[c.ch], c0 = C[c.ch], start = OD_START[c.ch];
+  if (k === undefined) return c.rows.map(() => null);
+  const anchored = typeof start === 'number';            // 填了起点 OD：从第一个点往后推
+  const v0 = c.rows[0].diff_mean;
+  if (!anchored && c0 === undefined) return c.rows.map(() => null);
+  return c.rows.map(r => {
+    if (!(r.diff_mean >= V_MIN)) return null;
+    return anchored ? (v0 > 0 ? start + Math.log10(v0 / r.diff_mean) / k : null)
+                    : (c0 - Math.log10(r.diff_mean)) / k;
+  });
 }
 
 function draw(channels) {
@@ -145,7 +158,7 @@ function draw(channels) {
   channels.forEach(c => { const l = c.rows[c.rows.length - 1]; if (l.time > latest.time) latest = l; });
   let html = '最新时间：' + latest.time +
     ('temp_c' in latest && !isNaN(latest.temp_c) ? '　芯片温度：' + latest.temp_c.toFixed(1) + ' °C' : '') +
-    '<div class="scroll"><table><tr><th></th><th>平均信号</th><th>CV</th><th>暗电压</th><th>吸光度 A</th><th>OD600</th><th>点数</th></tr>';
+    '<div class="scroll"><table><tr><th></th><th>平均信号</th><th>CV</th><th>暗电压</th><th>吸光度 A</th><th>OD600</th><th>换算方式</th><th>点数</th></tr>';
   channels.forEach(c => {
     const l = c.rows[c.rows.length - 1], a = absorbance(c.rows);
     const aLast = a[a.length - 1];
@@ -156,6 +169,7 @@ function draw(channels) {
       '<td>' + l.v_off.toFixed(4) + ' V</td>' +
       '<td>' + (aLast === null ? '—' : aLast.toFixed(3)) + '</td>' +
       '<td>' + (oLast === null ? (K[c.ch] === undefined ? '未校准' : '<span class="bad">超量程</span>') : oLast.toFixed(3)) + '</td>' +
+      '<td>' + (typeof OD_START[c.ch] === 'number' ? '起点 ' + OD_START[c.ch].toFixed(3) : '校准培养基') + '</td>' +
       '<td>' + c.rows.length + '</td></tr>';
   });
   document.getElementById('status').innerHTML = html + '</table></div>';
@@ -200,9 +214,12 @@ function draw(channels) {
   document.getElementById('modeV').className = mode === 'V' ? 'on' : '';
   document.getElementById('modeA').className = mode === 'A' ? 'on' : '';
   document.getElementById('modeO').className = mode === 'O' ? 'on' : '';
+  const nAnch = channels.filter(c => typeof OD_START[c.ch] === 'number').length;
   document.getElementById('note').textContent = mode === 'O'
-    ? 'OD600 = (C − log10(信号)) ÷ K，按 2026-12-08 的校准换算成酶标仪 PathCheck 后的读数（1 cm，未扣培养基本底），误差约 ±0.005–0.01。' +
-      '只有在 LED 亮度、对光和培养基都和校准时一样的前提下才准。信号低于 ' + V_MIN + ' V 后不再画（超量程）。'
+    ? (nAnch === channels.length ? 'OD600 = 起点 OD + log10(第一个点的信号 ÷ 现在的信号) ÷ K，起点 OD 是这次实验开始时酶标仪测的值。'
+       : nAnch === 0 ? 'OD600 = (C − log10(信号)) ÷ K，按 2026-12-08 校准时的培养基换算；换了培养基要在 OD_START 里填起点 OD。'
+       : '填了起点 OD 的路从起点往后推，没填的路按校准时的培养基换算。') +
+      '换算到酶标仪 PathCheck 后的读数（1 cm）。信号低于 ' + V_MIN + ' V 后不再画（超量程）。'
     : mode === 'A'
     ? '吸光度：每一路用自己的第一个点当空白 V0。点图例可以隐藏某一路。'
     : '点图例可以隐藏某一路。';
