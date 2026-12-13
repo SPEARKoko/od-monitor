@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OD 监测</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.js" integrity="sha384-TX/f1lZ1ZdNiOfK82U+1WdqZ2ROz/gZ1YoyFc8Dpf0ufPTgbFQHjAG1Ef1U5hGGo" crossorigin="anonymous"></script>
 <style>
   body { font-family: sans-serif; margin: 16px; background: #fafafa; color: #222; }
   #wrap { max-width: 900px; margin: auto; }
@@ -31,6 +31,12 @@
   #names label { width: 5.2em; white-space: nowrap; }
   #names input { flex: 1; max-width: 320px; font-size: 16px; padding: 6px 8px; }
   #names .hint { color: #666; font-size: 13px; margin-top: 4px; }
+  #names input:disabled { background: #eee; color: #555; }
+  #nameBar { margin-top: 8px; }
+  #nameMsg, #tokenMsg { font-size: 14px; margin-left: 6px; }
+  #tokenBox { margin-top: 14px; }
+  #tokenBox summary { cursor: pointer; color: #1f6fd1; }
+  #tokenInput { font-size: 15px; padding: 6px 8px; width: 260px; max-width: 100%; margin: 6px 0; }
 </style>
 </head>
 <body>
@@ -57,7 +63,19 @@
     <div id="names">
       <h3>曲线名字</h3>
       <div id="nameList"></div>
-      <div class="hint">填了名字，图例和表格里就显示这个名字；留空就显示"第 N 路"。名字只保存在这台设备的这个浏览器里。</div>
+      <div class="bar" id="nameBar">
+        <button id="nameSave">保存名字（所有设备可见）</button>
+        <span id="nameMsg"></span>
+      </div>
+      <div class="hint" id="nameHint"></div>
+      <details id="tokenBox">
+        <summary>在这台设备上启用改名（需要令牌）</summary>
+        <p class="hint">在这里粘贴一个<b>只能读写这个仓库</b>的 GitHub 令牌。它只保存在这台设备的这个浏览器里，不会写进网页文件，也不会发给别人。只想看名字的设备不用填。</p>
+        <input type="password" id="tokenInput" placeholder="github_pat_..." autocomplete="off">
+        <button id="tokenSave">保存令牌</button>
+        <button id="tokenClear">清除令牌</button>
+        <span id="tokenMsg"></span>
+      </details>
     </div>
   </div>
 </div>
@@ -111,11 +129,13 @@ function parsePayload(text) {
   const channels = [];
   if (text.trim().startsWith('{')) {
     const obj = JSON.parse(text);
+    sharedNames = (obj.names && typeof obj.names === 'object') ? obj.names : {};
     Object.keys(obj.channels).map(Number).sort((a, b) => a - b).forEach(k => {
       const rows = parseCsv(obj.channels[String(k)]);
       if (rows.length) channels.push({ ch: k, rows: rows });
     });
   } else {
+    sharedNames = {};
     const rows = parseCsv(text);
     if (rows.length) channels.push({ ch: 1, rows: rows });
   }
@@ -160,36 +180,136 @@ function odEstimate(c) {
   });
 }
 
-// ===== 曲线名字：存在浏览器里，换设备要重新填 =====
-// 想让所有设备都默认显示同样的名字，可以直接写在这里，例如 { 1: '880nm 1.3mW', 2: '黑暗对照' }
+// ===== 曲线名字 =====
+// 名字的来源，前面的优先：
+//   1. 网页上保存的名字：加密后存在仓库的 names.enc.json 里，所有设备都能看到
+//   2. 实验电脑上 names.txt 里写的（跟数据一起加密上传）
+//   3. 这里写死的默认名字（注意：仓库是公开的，写在这里别人看得到）
+// 往仓库里写需要 GitHub 令牌。令牌只存在填它的那台设备的浏览器里，绝不要写进这个文件。
 const DEFAULT_NAMES = {};
-let names = {};
-try { names = JSON.parse(localStorage.getItem('od_names') || '{}') || {}; } catch (e) { names = {}; }
-function saveNames() { try { localStorage.setItem('od_names', JSON.stringify(names)); } catch (e) {} }
-function nameOf(ch) { return (names[ch] || DEFAULT_NAMES[ch] || '').trim(); }
+const NAMES_FILE = 'names.enc.json';
+const GH_OWNER = '';                  // 留空 = 从网址自动判断（xxx.github.io/仓库名/）
+const GH_REPO = '';
+const ITERATIONS = 310000;            // 和 uploader 一致
+
+let sharedNames = {};                 // 来自 names.txt（在数据文件里）
+let webNames = {};                    // 来自 names.enc.json
+let webNamesTime = '';
+function store(k, v) { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) {} }
+function load(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function getToken() { return (load('od_gh_token') || '').trim(); }
+
+function fallbackOf(ch) { return String(sharedNames[ch] || DEFAULT_NAMES[ch] || '').trim(); }
+function nameOf(ch) { return String(webNames[ch] || '').trim() || fallbackOf(ch); }
 function labelOf(ch) { return nameOf(ch) || '第 ' + ch + ' 路'; }
 function esc(t) { return String(t).replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])); }
 
-let nameTimer = null;
+const toB64 = buf => { let t = ''; new Uint8Array(buf).forEach(x => t += String.fromCharCode(x)); return btoa(t); };
+async function encrypt(text, pw) {
+  const enc = new TextEncoder();
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const material = await crypto.subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'PBKDF2', salt: salt, iterations: ITERATIONS, hash: 'SHA-256' },
+    material, { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
+  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv }, key, enc.encode(text));
+  return JSON.stringify({ v: 1, iter: ITERATIONS, salt: toB64(salt), iv: toB64(iv), data: toB64(data) });
+}
+
+function useNames(obj) {                                  // 只接受比手头更新的
+  if (!obj || typeof obj.names !== 'object' || obj.names === null) return;
+  const t = String(obj.updated || '');
+  if (t >= webNamesTime) { webNames = obj.names; webNamesTime = t; }
+}
+
+// 读仓库里的名字（不需要令牌）。读不到就用这台设备上次保存时留的副本。
+async function loadNames() {
+  try { useNames(JSON.parse(load('od_names_cache') || 'null')); } catch (e) {}
+  try {
+    const res = await fetch(NAMES_FILE + '?t=' + Date.now());
+    if (res.ok) useNames(JSON.parse(await decrypt(await res.json(), password)));
+  } catch (e) {}                                          // 文件还不存在、或解不开：当作没有
+}
+
+function repoInfo() {
+  const owner = GH_OWNER || location.hostname.split('.')[0];
+  const repo = GH_REPO || location.pathname.split('/').filter(Boolean)[0] || '';
+  return { owner: owner, repo: repo };
+}
+
+async function saveNamesToRepo(newNames) {
+  const token = getToken();
+  if (!token) throw new Error('这台设备还没有填令牌');
+  const r = repoInfo();
+  if (!r.owner || !r.repo) throw new Error('判断不出仓库名，请在 index.html 里填 GH_OWNER 和 GH_REPO');
+  const url = 'https://api.github.com/repos/' + encodeURIComponent(r.owner) + '/' + encodeURIComponent(r.repo) + '/contents/' + NAMES_FILE;
+  const headers = { 'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json' };
+  const payload = { names: newNames, updated: new Date().toISOString() };
+  const body = { message: 'update names', content: btoa(await encrypt(JSON.stringify(payload), password)) };
+  const cur = await fetch(url, { headers: headers, cache: 'no-store' });
+  if (cur.status === 401) throw new Error('令牌无效或已过期');
+  if (cur.ok) body.sha = (await cur.json()).sha;
+  else if (cur.status !== 404) throw new Error('读取仓库失败（' + cur.status + '），请检查令牌的权限');
+  const put = await fetch(url, { method: 'PUT', headers: headers, body: JSON.stringify(body) });
+  if (put.status === 401) throw new Error('令牌无效或已过期');
+  if (put.status === 403 || put.status === 404) throw new Error('令牌没有写这个仓库的权限（需要 Contents: Read and write）');
+  if (!put.ok) throw new Error('保存失败（' + put.status + '）');
+  useNames(payload);
+  store('od_names_cache', JSON.stringify(payload));
+}
+
+function refreshNameUi() {
+  const has = !!getToken();
+  document.querySelectorAll('#nameList input').forEach(i => { i.disabled = !has; });
+  document.getElementById('nameBar').style.display = has ? '' : 'none';
+  document.getElementById('nameHint').textContent = has
+    ? '改完点"保存名字"。保存后大约一分钟，其他设备刷新网页就能看到。留空的路显示"第 N 路"。'
+    : '这台设备只能看名字。要在这里改名字，展开下面一行填一次令牌。';
+  document.getElementById('tokenMsg').textContent = has ? '这台设备已保存令牌' : '';
+}
+
 function buildNameInputs(channels) {
   const box = document.getElementById('nameList');
-  const want = channels.map(c => c.ch).join(',');
-  if (box.dataset.built === want) return;                 // 已经建好了，不要打断正在输入的人
+  const want = channels.map(c => c.ch).join(',') + '|' + webNamesTime + '|' + channels.map(c => fallbackOf(c.ch)).join(',');
+  if (box.dataset.built === want) return;                 // 没变化就不重建，免得打断正在输入的人
   box.dataset.built = want;
   box.textContent = '';
   channels.forEach(c => {
     const row = document.createElement('div'); row.className = 'row';
     const lab = document.createElement('label'); lab.textContent = '第 ' + c.ch + ' 路'; lab.htmlFor = 'name' + c.ch;
     const inp = document.createElement('input'); inp.id = 'name' + c.ch; inp.type = 'text'; inp.maxLength = 40;
-    inp.placeholder = DEFAULT_NAMES[c.ch] || '例如 880nm 1.3mW';
-    inp.value = names[c.ch] || '';
-    inp.addEventListener('input', () => {
-      names[c.ch] = inp.value; saveNames();
-      clearTimeout(nameTimer); nameTimer = setTimeout(() => { if (lastData) draw(lastData); }, 400);
-    });
+    inp.dataset.ch = c.ch;
+    inp.placeholder = fallbackOf(c.ch) || '例如 880nm 1.3mW';
+    inp.value = String(webNames[c.ch] || '');
     row.appendChild(lab); row.appendChild(inp); box.appendChild(row);
   });
+  refreshNameUi();
 }
+
+document.getElementById('nameSave').onclick = async () => {
+  const msg = document.getElementById('nameMsg'), btn = document.getElementById('nameSave');
+  const newNames = Object.assign({}, webNames);           // 这次没显示出来的路保持原样
+  document.querySelectorAll('#nameList input').forEach(i => {
+    const v = i.value.trim();
+    if (v) newNames[i.dataset.ch] = v; else delete newNames[i.dataset.ch];
+  });
+  btn.disabled = true; msg.textContent = '保存中...'; msg.className = '';
+  try {
+    await saveNamesToRepo(newNames);
+    msg.textContent = '已保存。其他设备大约一分钟后刷新可见。'; msg.className = 'good';
+    if (lastData) draw(lastData);
+  } catch (e) { msg.textContent = e.message; msg.className = 'bad'; }
+  btn.disabled = false;
+};
+document.getElementById('tokenSave').onclick = () => {
+  const inp = document.getElementById('tokenInput'), v = inp.value.trim();
+  if (!v) { document.getElementById('tokenMsg').textContent = '请先粘贴令牌'; return; }
+  store('od_gh_token', v); inp.value = '';
+  refreshNameUi();
+};
+document.getElementById('tokenClear').onclick = () => {
+  store('od_gh_token', null); document.getElementById('tokenInput').value = '';
+  refreshNameUi(); document.getElementById('tokenMsg').textContent = '已清除';
+};
 
 function draw(channels) {
   lastData = channels;
@@ -274,6 +394,7 @@ async function enter() {
   password = document.getElementById('pw').value;
   try {
     const channels = await loadData();
+    await loadNames();
     document.getElementById('login').style.display = 'none';
     document.getElementById('main').style.display = 'block';
     draw(channels);
@@ -286,7 +407,7 @@ async function enter() {
 document.getElementById('go').onclick = enter;
 document.getElementById('pw').addEventListener('keydown', e => { if (e.key === 'Enter') enter(); });
 document.getElementById('refresh').onclick = async () => {
-  try { draw(await loadData()); } catch (e) { alert(e.message); }
+  try { const d = await loadData(); await loadNames(); draw(d); } catch (e) { alert(e.message); }
 };
 document.getElementById('modeV').onclick = () => { mode = 'V'; if (lastData) draw(lastData); };
 document.getElementById('modeA').onclick = () => { mode = 'A'; if (lastData) draw(lastData); };
